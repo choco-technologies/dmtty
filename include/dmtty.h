@@ -3,6 +3,7 @@
 
 #include "dmtty_defs.h"
 #include "dmtty_types.h"
+#include <stddef.h>
 
 /**
  * @brief Attach a backing file to a new terminal device node
@@ -47,5 +48,12 @@ dmod_dmtty_api(1.0, int, _attach, (const char *backing_path, const char *name, u
  *         -EPERM if `name` refers to the main "/dev/tty" node
  */
 dmod_dmtty_api(1.0, int, _detach, (const char *name));
+
+/**
+ * Copy the multiplexer path reported by devfs after publication.
+ * Returns -ENOENT until the node is published and -ENAMETOOLONG if the
+ * caller's buffer is too small. Open the returned path to allocate a PTY.
+ */
+dmod_dmtty_api(1.0, int, _get_ptmx_path, (char *path, size_t capacity));
 
 #endif // DMTTY_H

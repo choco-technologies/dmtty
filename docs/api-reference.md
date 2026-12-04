@@ -217,19 +217,20 @@ dmhaman_call_handler(DMTTY_HANDLER_NAME_DEVICE_AVAILABLE, &params);
 `dmtty` reacts exactly as `dmtty_attach(params.path, params.name, params.flags)`
 would.
 
-## Output ioctls
+## Local pseudoterminals
 
-`dmtty_ioctl_cmd_get_onlcr` and `dmtty_ioctl_cmd_set_onlcr` take a `bool*` and
-read/change LF to CRLF processing for the entire node. Both return `-EINVAL`
-for a null argument. New nodes default to enabled; the main node can override
-this with `[dmtty] onlcr=off`. These commands are appended to the existing
-ioctl range, preserving previous command numbers.
+Use `dmtty_get_ptmx_path()` to get the multiplexer path supplied by devfs.
+The name is `ptmx` under the actual devfs mount. Each read-write open creates a
+master handle and a distinct `ptyN` slave device in the same mount. The slave can serve as standard input, output, error
+and log for a child process. Its TTY settings use the existing slave ioctls.
 
-```c
-bool enabled = false;
-Dmod_Ioctl(file, dmtty_ioctl_cmd_set_onlcr, &enabled);
-```
+| Operation | Argument and behavior |
+|-----------|-----------------------|
+| `dmtty_ioctl_cmd_get_pty_path` | On the master, copies the slave's absolute path into a `char[DMTTY_MAX_PATH_LEN + 1]` buffer. Waits up to one second for publication. |
+| `dmtty_ioctl_cmd_set_size` | Takes a pointer to a `dmtty_size_t` containing nonzero columns and rows. |
+| `dmtty_ioctl_cmd_get_size` | Copies the shared dimensions into a `dmtty_size_t` on either end. |
 
-This preference is independent of input echo/canonical flags. For binary
-output, disable `onlcr` explicitly (or write to the backing device directly).
-Clearing input flags alone still permits terminal output in shell line editors.
+Read the master to drain slave output without blocking. Write it to queue
+input for the slave. A full input queue can cause a short write. The master
+owner can retry the unwritten bytes after the slave has read more input.
+Closing the master unpublishes the slave and existing slave readers see EOF.

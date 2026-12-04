@@ -9,6 +9,7 @@ static size_t sent_size, budget = sizeof(sent);
 static size_t input_pos, input_size;
 static const unsigned char *input;
 static int locked;
+static struct dmosi_semaphore { unsigned count; } path_ready;
 
 static size_t send_bytes(const void *buffer, size_t size)
 {
@@ -37,14 +38,103 @@ static size_t file_read(void *buffer, size_t size, size_t count, void *file)
     return count;
 }
 
-static int lock(dmosi_mutex_t mutex) { (void)mutex; assert(!locked); locked = 1; return 0; }
-static int unlock(dmosi_mutex_t mutex) { (void)mutex; assert(locked); locked = 0; return 0; }
+static int lock(dmosi_mutex_t mutex) { (void)mutex; ++locked; return 0; }
+static int unlock(dmosi_mutex_t mutex) { (void)mutex; assert(locked); --locked; return 0; }
 static void expect(const void *bytes, size_t size)
 {
     assert(sent_size == size);
     assert(memcmp(sent, bytes, size) == 0);
     sent_size = 0;
     budget = sizeof(sent);
+}
+
+static int wait_ready(dmosi_semaphore_t semaphore, uint32_t count, int32_t timeout)
+{
+    assert(semaphore == &path_ready && count == 1 && timeout == PTY_PUBLISH_TIMEOUT_MS);
+    if (path_ready.count == 0)
+        return -ETIMEDOUT;
+    --path_ready.count;
+    return 0;
+}
+
+static int post_ready(dmosi_semaphore_t semaphore, uint32_t count)
+{
+    assert(semaphore == &path_ready && count == 1 && path_ready.count == 0);
+    ++path_ready.count;
+    return 0;
+}
+
+static void expect_multiplexer_path(struct dmdrvi_context *context)
+{
+    char path[DMTTY_MAX_PATH_LEN + 1];
+    g_ptmx_path_lock = (dmosi_mutex_t)context; /* lock stub only counts calls */
+
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == -ENOENT);
+    dmdrvi_dmtty_path_ready(context, &ptmx_dev, "/devices/test/ptmx");
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == 0);
+    assert(strcmp(path, "/devices/test/ptmx") == 0);
+    assert(dmtty_get_ptmx_path(path, 5) == -ENAMETOOLONG);
+
+    set_ptmx_path("");
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == -ENOENT);
+    g_ptmx_path_lock = NULL;
+    assert(locked == 0);
+}
+
+static void expect_pseudoterminal(struct dmdrvi_context *context)
+{
+    pty_t pty = {.ready = &path_ready};
+    pty.input = (pty_queue_t){ pty.input_bytes, sizeof(pty.input_bytes), 0, 0 };
+    pty.output = (pty_queue_t){ pty.output_bytes, sizeof(pty.output_bytes), 0, 0 };
+    dmtty_slot_t slot = { .pty = &pty, .flags = DMTTY_FLAGS_DEFAULT, .onlcr = true };
+    dmtty_handle_t slave = { .slot = &slot };
+    dmtty_handle_t master = { .slot = &slot, .master = true };
+    char path[DMTTY_MAX_PATH_LEN + 1], bytes[16];
+
+    assert(dmdrvi_dmtty_ioctl(context, &master, dmtty_ioctl_cmd_get_pty_path, path) == -ETIMEDOUT);
+    memcpy(pty.path, "/dev/pty0", sizeof("/dev/pty0"));
+    path_ready.count = 1;
+    assert(dmdrvi_dmtty_ioctl(context, &master, dmtty_ioctl_cmd_get_pty_path, path) == 0);
+    assert(strcmp(path, "/dev/pty0") == 0);
+    assert(dmdrvi_dmtty_ioctl(context, &master, dmtty_ioctl_cmd_get_pty_path, path) == 0);
+    assert(dmdrvi_dmtty_ioctl(context, &slave, dmtty_ioctl_cmd_get_pty_path, path) == -ENOTTY);
+    assert(dmdrvi_dmtty_write(context, &master, "abc\r", 4, 0) == 4);
+    assert(dmdrvi_dmtty_read(context, &slave, bytes, sizeof(bytes), 0) == 4);
+    assert(memcmp(bytes, "abc\n", 4) == 0);
+    assert(dmdrvi_dmtty_read(context, &master, bytes, sizeof(bytes), 0) == 5);
+    assert(memcmp(bytes, "abc\r\n", 5) == 0);
+    assert(dmdrvi_dmtty_read(context, &master, bytes, sizeof(bytes), 0) == 0);
+
+    uint32_t flags = 0;
+    assert(dmdrvi_dmtty_ioctl(context, &master, dmtty_ioctl_cmd_set_flags, &flags) == -ENOTTY);
+    assert(dmdrvi_dmtty_ioctl(context, &slave, dmtty_ioctl_cmd_set_flags, &flags) == 0);
+    assert(dmdrvi_dmtty_write(context, &master, "\003\t", 2, 0) == 2);
+    assert(dmdrvi_dmtty_read(context, &slave, bytes, sizeof(bytes), 0) == 2);
+    assert(memcmp(bytes, "\003\t", 2) == 0);
+    assert(dmdrvi_dmtty_read(context, &master, bytes, sizeof(bytes), 0) == 0);
+
+    dmtty_size_t size = {54, 24};
+    assert(dmdrvi_dmtty_ioctl(context, &master, dmtty_ioctl_cmd_set_size, &size) == 0);
+    size = (dmtty_size_t){0};
+    assert(dmdrvi_dmtty_ioctl(context, &slave, dmtty_ioctl_cmd_set_size, &size) == -EINVAL);
+    assert(dmdrvi_dmtty_ioctl(context, &slave, dmtty_ioctl_cmd_get_size, &size) == 0);
+    assert(size.columns == 54 && size.rows == 24);
+
+    char full[PTY_INPUT_CAPACITY] = {0};
+    assert(dmdrvi_dmtty_write(context, &master, full, sizeof(full) - 1, 0) == sizeof(full) - 1);
+    assert(dmdrvi_dmtty_write(context, &master, "\033[A", 3, 0) == 1);
+    assert(dmdrvi_dmtty_write(context, &master, "[A", 2, 0) == 0);
+    assert(dmdrvi_dmtty_read(context, &slave, full, sizeof(full), 0) == sizeof(full));
+    assert(full[sizeof(full) - 1] == '\033');
+    assert(dmdrvi_dmtty_write(context, &master, "[A", 2, 0) == 2);
+    assert(dmdrvi_dmtty_read(context, &slave, bytes, sizeof(bytes), 0) == 2);
+    assert(memcmp(bytes, "[A", 2) == 0);
+
+    pty.closed = true;
+    slot.detached = true;
+    assert(dmdrvi_dmtty_read(context, &slave, bytes, sizeof(bytes), 0) == 0);
+    assert(dmdrvi_dmtty_write(context, &slave, "x", 1, 0) == 0);
+    assert(locked == 0);
 }
 
 int main(void)
@@ -54,7 +144,11 @@ int main(void)
     Dmod_FileRead = file_read;
     dmosi_mutex_lock = lock;
     dmosi_mutex_unlock = unlock;
+    dmosi_semaphore_wait = wait_ready;
+    dmosi_semaphore_post = post_ready;
     struct dmdrvi_context context = { .magic = DMTTY_CONTEXT_MAGIC };
+    expect_multiplexer_path(&context);
+    expect_pseudoterminal(&context);
     dmtty_slot_t slot = { .flags = DMTTY_FLAGS_DEFAULT, .onlcr = true };
     dmtty_handle_t h = { .slot = &slot, .backing_file = sent };
     dmtty_handle_t other = { .slot = &slot, .backing_file = sent };

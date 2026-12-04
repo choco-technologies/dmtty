@@ -8,6 +8,7 @@
  * @brief Maximum length of a backing file path (excluding null terminator)
  */
 #define DMTTY_MAX_PATH_LEN     63
+#define DMTTY_PTMX_NAME        "ptmx"
 
 /**
  * @brief IO flags controlling the line discipline applied to a dmtty device node
@@ -64,8 +65,19 @@ typedef enum
 
     dmtty_ioctl_cmd_release_foreground,  /**< Stop being the foreground reader of this node (no-op for another handle): the next handle to read claims it; arg unused (pass NULL) */
 
+    dmtty_ioctl_cmd_get_size,            /**< Virtual screen size; arg = dmtty_size_t* */
+
+    dmtty_ioctl_cmd_set_size,            /**< Set PTY size; arg = const dmtty_size_t* */
+    dmtty_ioctl_cmd_get_pty_path,        /**< Master only; arg = char[DMTTY_MAX_PATH_LEN + 1] */
+
     dmtty_ioctl_cmd_max
 } dmtty_ioctl_cmd_t;
+
+typedef struct
+{
+    uint16_t columns;
+    uint16_t rows;
+} dmtty_size_t;
 
 /**
  * @brief Name of the dmhaman handler dmtty listens on for hot-plug announcements
