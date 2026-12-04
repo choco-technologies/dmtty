@@ -9,7 +9,6 @@
  */
 #define DMTTY_MAX_PATH_LEN     63
 #define DMTTY_PTMX_NAME        "ptmx"
-#define DMTTY_PTMX_PATH        "/dev/" DMTTY_PTMX_NAME
 
 /**
  * @brief IO flags controlling the line discipline applied to a dmtty device node

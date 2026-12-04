@@ -219,8 +219,9 @@ would.
 
 ## Local pseudoterminals
 
-Each read-write open of `/dev/ptmx` creates a master handle and a distinct
-`/dev/ptyN` slave device. The slave can serve as standard input, output, error
+Use `dmtty_get_ptmx_path()` to get the multiplexer path supplied by devfs.
+The name is `ptmx` under the actual devfs mount. Each read-write open creates a
+master handle and a distinct `ptyN` slave device in the same mount. The slave can serve as standard input, output, error
 and log for a child process. Its TTY settings use the existing slave ioctls.
 
 | Operation | Argument and behavior |

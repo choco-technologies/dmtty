@@ -64,6 +64,23 @@ static int post_ready(dmosi_semaphore_t semaphore, uint32_t count)
     return 0;
 }
 
+static void expect_multiplexer_path(struct dmdrvi_context *context)
+{
+    char path[DMTTY_MAX_PATH_LEN + 1];
+    g_ptmx_path_lock = (dmosi_mutex_t)context; /* lock stub only counts calls */
+
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == -ENOENT);
+    dmdrvi_dmtty_path_ready(context, &ptmx_dev, "/devices/test/ptmx");
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == 0);
+    assert(strcmp(path, "/devices/test/ptmx") == 0);
+    assert(dmtty_get_ptmx_path(path, 5) == -ENAMETOOLONG);
+
+    set_ptmx_path("");
+    assert(dmtty_get_ptmx_path(path, sizeof(path)) == -ENOENT);
+    g_ptmx_path_lock = NULL;
+    assert(locked == 0);
+}
+
 static void expect_pseudoterminal(struct dmdrvi_context *context)
 {
     pty_t pty = {.ready = &path_ready};
@@ -130,6 +147,7 @@ int main(void)
     dmosi_semaphore_wait = wait_ready;
     dmosi_semaphore_post = post_ready;
     struct dmdrvi_context context = { .magic = DMTTY_CONTEXT_MAGIC };
+    expect_multiplexer_path(&context);
     expect_pseudoterminal(&context);
     dmtty_slot_t slot = { .flags = DMTTY_FLAGS_DEFAULT, .onlcr = true };
     dmtty_handle_t h = { .slot = &slot, .backing_file = sent };

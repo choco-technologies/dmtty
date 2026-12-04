@@ -49,4 +49,11 @@ dmod_dmtty_api(1.0, int, _attach, (const char *backing_path, const char *name, u
  */
 dmod_dmtty_api(1.0, int, _detach, (const char *name));
 
+/**
+ * Copy the multiplexer path reported by devfs after publication.
+ * Returns -ENOENT until the node is published and -ENAMETOOLONG if the
+ * caller's buffer is too small. Open the returned path to allocate a PTY.
+ */
+dmod_dmtty_api(1.0, int, _get_ptmx_path, (char *path, size_t capacity));
+
 #endif // DMTTY_H

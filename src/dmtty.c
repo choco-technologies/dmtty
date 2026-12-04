@@ -127,6 +127,10 @@ typedef struct
  * callers do not need to carry a dmdrvi_context_t around themselves.
  */
 static dmdrvi_context_t g_default_context = NULL;
+/* Discovery has a module-level lock so it never dereferences a devfs context
+ * while that context is being unmounted. */
+static dmosi_mutex_t g_ptmx_path_lock;
+static char g_ptmx_path[DMTTY_MAX_PATH_LEN + 1];
 
 static const dmdrvi_dev_num_t ptmx_dev = {
     .flags = DMDRVI_NUM_ALT_NAME, .alt_name = DMTTY_PTMX_NAME
@@ -622,12 +626,17 @@ static int on_device_unavailable(void *parameters, void *user_ctx)
 
 int dmod_init(const Dmod_Config_t *Config)
 {
+    g_ptmx_path_lock = dmosi_mutex_create(false);
+    if (g_ptmx_path_lock == NULL)
+        return -ENOMEM;
     DMOD_LOG_INFO("DMTTY module initialized\n");
     return 0;
 }
 
 int dmod_deinit(void)
 {
+    dmosi_mutex_destroy(g_ptmx_path_lock);
+    g_ptmx_path_lock = NULL;
     DMOD_LOG_INFO("DMTTY module deinitialized\n");
     return 0;
 }
@@ -651,6 +660,35 @@ int dmtty_detach(const char *name)
         return -ENODEV;
     }
     return detach_internal(g_default_context, name, false);
+}
+
+static void set_ptmx_path(const char *path)
+{
+    size_t length = strlen(path);
+    dmosi_mutex_lock(g_ptmx_path_lock);
+    if (length < sizeof(g_ptmx_path))
+        memcpy(g_ptmx_path, path, length + 1);
+    else
+        g_ptmx_path[0] = '\0';
+    dmosi_mutex_unlock(g_ptmx_path_lock);
+    if (length >= sizeof(g_ptmx_path))
+        DMOD_LOG_ERROR("dmtty: ptmx path is too long\n");
+}
+
+int dmtty_get_ptmx_path(char *path, size_t capacity)
+{
+    if (path == NULL || capacity == 0)
+        return -EINVAL;
+    if (g_ptmx_path_lock == NULL)
+        return -ENOENT;
+
+    dmosi_mutex_lock(g_ptmx_path_lock);
+    size_t length = strlen(g_ptmx_path);
+    int ret = length == 0 ? -ENOENT : length >= capacity ? -ENAMETOOLONG : 0;
+    if (ret == 0)
+        memcpy(path, g_ptmx_path, length + 1);
+    dmosi_mutex_unlock(g_ptmx_path_lock);
+    return ret;
 }
 
 /* Each open of ptmx owns a new pair. Its reference keeps the slave slot
@@ -853,6 +891,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _free, ( dmdrvi_context_t cont
         return;
     }
 
+    set_ptmx_path("");
     dmhaman_unregister_handler(DMTTY_HANDLER_NAME_DEVICE_AVAILABLE, on_device_available);
     dmhaman_unregister_handler(DMTTY_HANDLER_NAME_DEVICE_UNAVAILABLE, on_device_unavailable);
 
@@ -1342,7 +1381,10 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _path_ready, ( dmdrvi_context_
         return;
     }
     if (dev_num->flags == ptmx_dev.flags && strcmp(dev_num->alt_name, ptmx_dev.alt_name) == 0)
+    {
+        set_ptmx_path(path);
         return;
+    }
 
     dmosi_mutex_lock(context->lock);
     dmtty_slot_t *slot = find_slot_by_dev_num(context, dev_num);
