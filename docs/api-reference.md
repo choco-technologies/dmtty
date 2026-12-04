@@ -217,37 +217,19 @@ dmhaman_call_handler(DMTTY_HANDLER_NAME_DEVICE_AVAILABLE, &params);
 `dmtty` reacts exactly as `dmtty_attach(params.path, params.name, params.flags)`
 would.
 
-## Output ioctls
+## Local pseudoterminals
 
-`dmtty_ioctl_cmd_get_onlcr` and `dmtty_ioctl_cmd_set_onlcr` take a `bool*` and
-read/change LF to CRLF processing for the entire node. Both return `-EINVAL`
-for a null argument. New nodes default to enabled; the main node can override
-this with `[dmtty] onlcr=off`. These commands are appended to the existing
-ioctl range, preserving previous command numbers.
+Each read-write open of `/dev/ptmx` creates a master handle and a distinct
+`/dev/ptyN` slave device. The slave can serve as standard input, output, error
+and log for a child process. Its TTY settings use the existing slave ioctls.
 
-```c
-bool enabled = false;
-Dmod_Ioctl(file, dmtty_ioctl_cmd_set_onlcr, &enabled);
-```
+| Operation | Argument and behavior |
+|-----------|-----------------------|
+| `dmtty_ioctl_cmd_get_pty_path` | On the master, copies the slave's absolute path into a `char[DMTTY_MAX_PATH_LEN + 1]` buffer. Waits up to one second for publication. |
+| `dmtty_ioctl_cmd_set_size` | Takes a pointer to a `dmtty_size_t` containing nonzero columns and rows. |
+| `dmtty_ioctl_cmd_get_size` | Copies the shared dimensions into a `dmtty_size_t` on either end. |
 
-This preference is independent of input echo/canonical flags. For binary
-output, disable `onlcr` explicitly (or write to the backing device directly).
-Clearing input flags alone still permits terminal output in shell line editors.
-
-### Private pseudoterminal
-
-`dmtty_pty_create(&master)` publishes a private slave through the active dmdevfs
-mount. Use `dmtty_pty_path()` to retrieve its absolute path after publication.
-An empty path is reported as `-EAGAIN`. Applications can connect a child
-process's standard streams to that path using the usual DMOD stream redirects.
-The slave does not emit a device event for console services.
-
-`dmtty_pty_write()` queues input for the slave and accepts one complete byte
-sequence at a time. If the bounded input queue is full, the caller can retry
-later. `dmtty_pty_read()` is nonblocking and drains the slave's output.
-`dmtty_pty_resize()` publishes the dimensions with the
-`dmtty_ioctl_cmd_get_size` ioctl on the slave.
-
-`dmtty_pty_close()` hangs up the session. Existing slave handles receive EOF
-and the private node is unpublished. The caller owns the master and must
-stop using it after close. A mounted dmtty context must outlive its masters.
+Read the master to drain slave output without blocking. Write it to queue
+input for the slave. A full input queue can cause a short write. The master
+owner can retry the unwritten bytes after the slave has read more input.
+Closing the master unpublishes the slave and existing slave readers see EOF.

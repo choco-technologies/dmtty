@@ -49,22 +49,4 @@ dmod_dmtty_api(1.0, int, _attach, (const char *backing_path, const char *name, u
  */
 dmod_dmtty_api(1.0, int, _detach, (const char *name));
 
-/**
- * A local pseudoterminal master owned by its caller. The slave is an ordinary
- * dmtty device, with its own line discipline and foreground reader. Private
- * slaves are not reported to automatic console services.
- */
-typedef struct dmtty_slot *dmtty_pty_t;
-
-dmod_dmtty_api(1.0, int, _pty_create, (dmtty_pty_t *master));
-/** Read the slave path after devfs publishes it. Returns -EAGAIN until ready. */
-dmod_dmtty_api(1.0, int, _pty_path, (dmtty_pty_t master, char *path, size_t capacity));
-/** Nonblocking slave output. Returns the byte count, zero when empty. */
-dmod_dmtty_api(1.0, int, _pty_read, (dmtty_pty_t master, void *data, size_t capacity));
-/** Queue all input bytes, or return -EAGAIN without queuing a partial key. */
-dmod_dmtty_api(1.0, int, _pty_write, (dmtty_pty_t master, const void *data, size_t size));
-dmod_dmtty_api(1.0, int, _pty_resize, (dmtty_pty_t master, uint16_t columns, uint16_t rows));
-/** Unpublish the slave and wake its readers/writers. Invalidates the master. */
-dmod_dmtty_api(1.0, void, _pty_close, (dmtty_pty_t master));
-
 #endif // DMTTY_H

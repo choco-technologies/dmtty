@@ -46,6 +46,7 @@ _Static_assert(dmtty_ioctl_cmd_get_flags == DMDRVI_IOCTL_CUSTOM_BASE,
 #define DMTTY_FOREGROUND_POLL_MS 20
 
 #define PTY_POLL_MS 5
+#define PTY_PUBLISH_TIMEOUT_MS 1000
 #define PTY_INPUT_CAPACITY 512
 #define PTY_OUTPUT_CAPACITY 4096
 
@@ -58,6 +59,7 @@ typedef struct
 typedef struct
 {
     dmosi_mutex_t lock;
+    dmosi_semaphore_t ready;
     bool closed;
     char path[DMTTY_MAX_PATH_LEN + 1];
     dmtty_size_t size;
@@ -96,6 +98,7 @@ struct dmdrvi_context
     uint32_t           magic;          /**< Magic number for validation */
     dmlist_context_t  *slots;          /**< List of dmtty_slot_t* exposed by this context */
     dmosi_mutex_t      lock;           /**< Guards `slots` and each slot's mutable fields */
+    bool               ptmx_announced;
     uint32_t           next_auto_index; /**< Monotonic counter used to name auto-numbered nodes ("ttyN") */
 };
 
@@ -113,6 +116,7 @@ typedef struct
     size_t        line_len;                       /**< Bytes currently assembled into line_buf */
     size_t        line_pos;                       /**< Read offset into a completed line */
     bool          have_line;                      /**< True once line_buf holds a complete line */
+    bool          master;                        /**< An open of ptmx, holding the private PTY alive */
     bool          skip_next_lf;                   /**< True right after a CR was turned into the line terminator, so a following bare LF (the rest of a CRLF pair) is swallowed instead of starting an empty line */
 } dmtty_handle_t;
 
@@ -123,6 +127,10 @@ typedef struct
  * callers do not need to carry a dmdrvi_context_t around themselves.
  */
 static dmdrvi_context_t g_default_context = NULL;
+
+static const dmdrvi_dev_num_t ptmx_dev = {
+    .flags = DMDRVI_NUM_ALT_NAME, .alt_name = DMTTY_PTMX_NAME
+};
 
 static bool is_valid_context(dmdrvi_context_t context);
 static bool string_to_bool(const char *s, bool default_value);
@@ -245,6 +253,7 @@ static void free_slot(dmtty_slot_t *slot)
 {
     if (slot->pty != NULL)
     {
+        dmosi_semaphore_destroy(slot->pty->ready);
         dmosi_mutex_destroy(slot->pty->lock);
         Dmod_Free(slot->pty);
     }
@@ -402,6 +411,9 @@ static int attach_internal(dmdrvi_context_t context, const char *backing_path, c
     {
         return -EINVAL;
     }
+
+    if (name != NULL && strcmp(name, DMTTY_PTMX_NAME) == 0)
+        return -EEXIST;
 
     if (name != NULL && strlen(name) > DMDRVI_ALT_NAME_MAX_LEN)
     {
@@ -641,31 +653,31 @@ int dmtty_detach(const char *name)
     return detach_internal(g_default_context, name, false);
 }
 
-int dmtty_pty_create(dmtty_pty_t *master)
+/* Each open of ptmx owns a new pair. Its reference keeps the slave slot
+ * alive until the master is closed, including while devfs publishes it. */
+static dmtty_slot_t *create_pty(dmdrvi_context_t context)
 {
-    if (master == NULL)
-        return -EINVAL;
-    *master = NULL;
-    dmdrvi_context_t context = g_default_context;
-    if (context == NULL)
-        return -ENODEV;
-
     dmtty_slot_t *slot = create_slot();
+    if (slot == NULL)
+        return NULL;
     pty_t *pty = Dmod_Malloc(sizeof(*pty));
-    if (slot == NULL || pty == NULL)
+    if (pty == NULL)
     {
-        if (slot != NULL)
-            free_slot(slot);
-        Dmod_Free(pty);
-        return -ENOMEM;
+        free_slot(slot);
+        return NULL;
     }
     memset(pty, 0, sizeof(*pty));
     pty->lock = dmosi_mutex_create(false);
-    if (pty->lock == NULL)
+    pty->ready = dmosi_semaphore_create(0, 1);
+    if (pty->lock == NULL || pty->ready == NULL)
     {
-        free_slot(slot);
+        if (pty->ready != NULL)
+            dmosi_semaphore_destroy(pty->ready);
+        if (pty->lock != NULL)
+            dmosi_mutex_destroy(pty->lock);
         Dmod_Free(pty);
-        return -ENOMEM;
+        free_slot(slot);
+        return NULL;
     }
     pty->input = (pty_queue_t){ pty->input_bytes, sizeof(pty->input_bytes), 0, 0 };
     pty->output = (pty_queue_t){ pty->output_bytes, sizeof(pty->output_bytes), 0, 0 };
@@ -673,6 +685,7 @@ int dmtty_pty_create(dmtty_pty_t *master)
     slot->pty = pty;
     slot->flags = DMTTY_FLAGS_DEFAULT;
     slot->dev_num.flags = DMDRVI_NUM_ALT_NAME;
+    slot->open_count = 1;
 
     dmosi_mutex_lock(context->lock);
     do
@@ -685,74 +698,47 @@ int dmtty_pty_create(dmtty_pty_t *master)
     if (!added)
     {
         free_slot(slot);
-        return -ENOMEM;
+        return NULL;
     }
     dmdrvi_device_available(context, &slot->dev_num);
-    *master = slot;
-    return 0;
+    return slot;
 }
 
-int dmtty_pty_path(dmtty_pty_t master, char *path, size_t capacity)
+/* The semaphore acts as a latch: once signaled, all callers can read the
+ * same path. Devfs calls path_ready after the slave can be opened. */
+static int get_pty_path(pty_t *pty, char *path)
 {
-    if (master == NULL || path == NULL || capacity == 0)
-        return -EINVAL;
-    pty_t *pty = master->pty;
+    int ret = dmosi_semaphore_wait(pty->ready, 1, PTY_PUBLISH_TIMEOUT_MS);
+    if (ret != 0)
+        return ret;
     dmosi_mutex_lock(pty->lock);
     size_t length = strlen(pty->path);
-    int ret = length == 0 ? -EAGAIN : length >= capacity ? -ENAMETOOLONG : 0;
-    if (ret == 0)
+    if (length != 0)
         memcpy(path, pty->path, length + 1);
     dmosi_mutex_unlock(pty->lock);
-    return ret;
+    (void)dmosi_semaphore_post(pty->ready, 1);
+    return length == 0 ? -ENAMETOOLONG : 0;
 }
 
-int dmtty_pty_read(dmtty_pty_t master, void *data, size_t capacity)
+static int pty_ioctl(pty_t *pty, bool master, int command, void *arg)
 {
-    if (master == NULL || data == NULL)
+    if (pty == NULL || (command == dmtty_ioctl_cmd_get_pty_path && !master))
+        return -ENOTTY;
+    if (arg == NULL)
         return -EINVAL;
-    pty_t *pty = master->pty;
-    dmosi_mutex_lock(pty->lock);
-    size_t count = queue_read(&pty->output, data, capacity);
-    dmosi_mutex_unlock(pty->lock);
-    return (int)count;
-}
+    if (command == dmtty_ioctl_cmd_get_pty_path)
+        return get_pty_path(pty, arg);
 
-int dmtty_pty_write(dmtty_pty_t master, const void *data, size_t size)
-{
-    if (master == NULL || data == NULL)
+    dmtty_size_t *size = arg;
+    if (command == dmtty_ioctl_cmd_set_size && (size->columns == 0 || size->rows == 0))
         return -EINVAL;
-    pty_t *pty = master->pty;
     dmosi_mutex_lock(pty->lock);
-    int ret = size > pty->input.capacity ? -EMSGSIZE :
-              size > pty->input.capacity - pty->input.length ? -EAGAIN : 0;
-    if (ret == 0)
-        queue_write(&pty->input, data, size);
-    dmosi_mutex_unlock(pty->lock);
-    return ret;
-}
-
-int dmtty_pty_resize(dmtty_pty_t master, uint16_t columns, uint16_t rows)
-{
-    if (master == NULL || columns == 0 || rows == 0)
-        return -EINVAL;
-    pty_t *pty = master->pty;
-    dmosi_mutex_lock(pty->lock);
-    pty->size = (dmtty_size_t){columns, rows};
+    if (command == dmtty_ioctl_cmd_set_size)
+        pty->size = *size;
+    else
+        *size = pty->size;
     dmosi_mutex_unlock(pty->lock);
     return 0;
-}
-
-void dmtty_pty_close(dmtty_pty_t master)
-{
-    if (master == NULL)
-        return;
-    pty_t *pty = master->pty;
-    dmosi_mutex_lock(pty->lock);
-    pty->closed = true;
-    dmosi_mutex_unlock(pty->lock);
-    char name[DMDRVI_ALT_NAME_MAX_LEN + 1];
-    memcpy(name, master->dev_num.alt_name, sizeof(name));
-    (void)detach_internal(g_default_context, name, true);
 }
 
 /* ---- DMDRVI interface ---- */
@@ -918,27 +904,41 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void*, _open, ( dmdrvi_context_t con
         return NULL;
     }
 
-    dmosi_mutex_lock(context->lock);
-    dmtty_slot_t *slot = find_slot_by_dev_num(context, dev_num);
-    if (slot != NULL)
+    bool master = dev_num->flags == ptmx_dev.flags &&
+                  strcmp(dev_num->alt_name, ptmx_dev.alt_name) == 0;
+    /* Devfs probes nodes with a read-only open. Only a read-write open
+     * of the multiplexer should allocate a new pseudoterminal. */
+    if (master && (flags & DMDRVI_O_RDWR) == 0)
+        return NULL;
+
+    dmtty_handle_t *handle = Dmod_Malloc(sizeof(*handle));
+    if (handle == NULL)
+        return NULL;
+
+    dmtty_slot_t *slot;
+    if (master)
     {
-        slot->open_count++;
+        slot = create_pty(context);
     }
-    dmosi_mutex_unlock(context->lock);
+    else
+    {
+        dmosi_mutex_lock(context->lock);
+        slot = find_slot_by_dev_num(context, dev_num);
+        if (slot != NULL)
+            slot->open_count++;
+        dmosi_mutex_unlock(context->lock);
+    }
 
     if (slot == NULL)
     {
-        DMOD_LOG_ERROR("dmtty: no device node matches the requested dev_num\n");
+        Dmod_Free(handle);
+        if (!master)
+            DMOD_LOG_ERROR("dmtty: no device node matches the requested dev_num\n");
         return NULL;
     }
 
-    /* Always open the backing file read-write: echo needs to write back to
-     * it even when the caller only asked to read, and dmdevfs's own O_* flag
-     * encoding does not line up 1:1 with DMDRVI_O_* (see docs/dmtty.md), so
-     * trying to honor `flags` precisely here would be more misleading than
-     * helpful. An unbound slot (no `backing` configured, never attached) has
-     * nothing to open - it is left as NULL and handle_read()/handle_write()
-     * fall back to raw kernel stdin/stdout for it instead of failing here. */
+    /* For conventional TTYs, always open the backend read-write so echo
+     * can write back even when the caller opened only for reading. */
     void *backing_file = NULL;
     if (slot->backing_path != NULL)
     {
@@ -947,26 +947,20 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void*, _open, ( dmdrvi_context_t con
         {
             DMOD_LOG_ERROR("dmtty: failed to open backing file '%s'\n", slot->backing_path);
             unpin_slot(context, slot, NULL);
+            Dmod_Free(handle);
             return NULL;
         }
     }
 
-    dmtty_handle_t *handle = Dmod_Malloc(sizeof(dmtty_handle_t));
-    if (handle == NULL)
-    {
-        Dmod_FileClose(backing_file);
-        unpin_slot(context, slot, NULL);
-        return NULL;
-    }
     memset(handle, 0, sizeof(*handle));
     handle->slot = slot;
     handle->backing_file = backing_file;
+    handle->master = master;
 
     /* Opening a node does not make the handle its foreground reader: the first handle that reads an unclaimed node does (_read()). A
      * process has a handle for each of its streams, opened one after another, and only the one bound to stdin ever reads - claiming on
      * open would hand the node to whichever happened to be opened while it was unclaimed (stdout of a child whose stdin is re-bound,
      * for one), and the reader would then wait for its turn forever. */
-    (void)flags;
     return handle;
 }
 
@@ -983,6 +977,14 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _close, ( dmdrvi_context_t con
         Dmod_FileClose(h->backing_file);
     }
 
+    if (h->master)
+    {
+        pty_t *pty = h->slot->pty;
+        dmosi_mutex_lock(pty->lock);
+        pty->closed = true;
+        dmosi_mutex_unlock(pty->lock);
+        (void)detach_internal(context, h->slot->dev_num.alt_name, true);
+    }
     unpin_slot(context, h->slot, h);
     Dmod_Free(handle);
 }
@@ -1007,6 +1009,14 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _read, ( dmdrvi_cont
 
     dmtty_handle_t *h = (dmtty_handle_t *)handle;
     dmtty_slot_t *slot = h->slot;
+
+    if (h->master)
+    {
+        dmosi_mutex_lock(slot->pty->lock);
+        size_t count = queue_read(&slot->pty->output, buffer, size);
+        dmosi_mutex_unlock(slot->pty->lock);
+        return (dmdrvi_ssize_t)count;
+    }
 
     /* Foreground arbitration: only the slot's foreground handle actually
      * pulls bytes off the backing file. A background handle (e.g. a job
@@ -1141,6 +1151,14 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _write, ( dmdrvi_con
     }
 
     dmtty_handle_t *h = (dmtty_handle_t *)handle;
+    if (h->master)
+    {
+        pty_t *pty = h->slot->pty;
+        dmosi_mutex_lock(pty->lock);
+        size_t count = queue_write(&pty->input, buffer, size);
+        dmosi_mutex_unlock(pty->lock);
+        return (dmdrvi_ssize_t)count;
+    }
     return (dmdrvi_ssize_t)handle_write(h, buffer, size);
 }
 
@@ -1163,16 +1181,14 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, int, _ioctl, ( dmdrvi_context_t cont
     dmtty_handle_t *h = (dmtty_handle_t *)handle;
     dmtty_slot_t *slot = h->slot;
 
+    if (command == dmtty_ioctl_cmd_get_size || command == dmtty_ioctl_cmd_set_size ||
+        command == dmtty_ioctl_cmd_get_pty_path)
+        return pty_ioctl(slot->pty, h->master, command, arg);
+    if (h->master)
+        return -ENOTTY;
+
     switch (command)
     {
-        case dmtty_ioctl_cmd_get_size:
-            if (arg == NULL) return -EINVAL;
-            if (slot->pty == NULL) return -ENOTTY;
-            dmosi_mutex_lock(slot->pty->lock);
-            *(dmtty_size_t *)arg = slot->pty->size;
-            dmosi_mutex_unlock(slot->pty->lock);
-            return 0;
-
         case dmtty_ioctl_cmd_get_onlcr:
             if (arg == NULL) return -EINVAL;
             dmosi_mutex_lock(slot->output_lock);
@@ -1325,24 +1341,33 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _path_ready, ( dmdrvi_context_
     {
         return;
     }
-    DMOD_LOG_INFO("path '%s' ready. Reporting to the tty\n", path);
+    if (dev_num->flags == ptmx_dev.flags && strcmp(dev_num->alt_name, ptmx_dev.alt_name) == 0)
+        return;
 
     dmosi_mutex_lock(context->lock);
     dmtty_slot_t *slot = find_slot_by_dev_num(context, dev_num);
     char name_buf[DMDRVI_ALT_NAME_MAX_LEN + 1];
+    bool announce_ptmx = false;
     if (slot != NULL)
     {
         if (slot->pty != NULL)
         {
             pty_t *pty = slot->pty;
             dmosi_mutex_lock(pty->lock);
-            if (strlen(path) < sizeof(pty->path))
-                memcpy(pty->path, path, strlen(path) + 1);
+            size_t length = strlen(path);
+            if (length < sizeof(pty->path))
+                memcpy(pty->path, path, length + 1);
             dmosi_mutex_unlock(pty->lock);
+            (void)dmosi_semaphore_post(pty->ready, 1);
             dmosi_mutex_unlock(context->lock);
             return;
         }
         Dmod_SnPrintf(name_buf, sizeof(name_buf), "%s", slot->dev_num.alt_name);
+        if (strcmp(name_buf, "tty") == 0 && !context->ptmx_announced)
+        {
+            context->ptmx_announced = true;
+            announce_ptmx = true;
+        }
     }
     dmosi_mutex_unlock(context->lock);
 
@@ -1351,6 +1376,8 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _path_ready, ( dmdrvi_context_
         DMOD_LOG_WARN("dmtty: path_ready for an unknown device number, ignoring\n");
         return;
     }
+    if (announce_ptmx)
+        dmdrvi_device_available(context, &ptmx_dev);
 
     /* Best-effort: libsystemd is an optional integration (device rules /
      * console@.ini), not a hard dependency of dmtty - a build/deployment
