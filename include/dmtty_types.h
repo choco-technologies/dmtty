@@ -64,8 +64,16 @@ typedef enum
 
     dmtty_ioctl_cmd_release_foreground,  /**< Stop being the foreground reader of this node (no-op for another handle): the next handle to read claims it; arg unused (pass NULL) */
 
+    dmtty_ioctl_cmd_get_size,            /**< Virtual screen size; arg = dmtty_size_t* */
+
     dmtty_ioctl_cmd_max
 } dmtty_ioctl_cmd_t;
+
+typedef struct
+{
+    uint16_t columns;
+    uint16_t rows;
+} dmtty_size_t;
 
 /**
  * @brief Name of the dmhaman handler dmtty listens on for hot-plug announcements

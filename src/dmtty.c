@@ -45,13 +45,35 @@ _Static_assert(dmtty_ioctl_cmd_get_flags == DMDRVI_IOCTL_CUSTOM_BASE,
  */
 #define DMTTY_FOREGROUND_POLL_MS 20
 
+#define PTY_POLL_MS 5
+#define PTY_INPUT_CAPACITY 512
+#define PTY_OUTPUT_CAPACITY 4096
+
+typedef struct
+{
+    uint8_t *bytes;
+    size_t capacity, head, length;
+} pty_queue_t;
+
+typedef struct
+{
+    dmosi_mutex_t lock;
+    bool closed;
+    char path[DMTTY_MAX_PATH_LEN + 1];
+    dmtty_size_t size;
+    pty_queue_t input, output;
+    uint8_t input_bytes[PTY_INPUT_CAPACITY];
+    uint8_t output_bytes[PTY_OUTPUT_CAPACITY];
+} pty_t;
+
 /**
  * @brief A single exposed device node: a device number plus the backing
  *        file it forwards to/from and the line discipline applied to it
  */
-typedef struct
+typedef struct dmtty_slot
 {
     dmdrvi_dev_num_t dev_num;                          /**< Device number this slot is exposed under */
+    pty_t           *pty;
     char            *backing_path;                      /**< Path forwarded to/from (NULL = unbound), owned by this slot */
     uint32_t         flags;                             /**< Current IO flags (dmtty_flags_t bitmask) */
     bool             onlcr;                            /**< Enable LF to CRLF output processing independently of input flags */
@@ -221,9 +243,74 @@ static dmtty_slot_t *create_slot(void)
 
 static void free_slot(dmtty_slot_t *slot)
 {
+    if (slot->pty != NULL)
+    {
+        dmosi_mutex_destroy(slot->pty->lock);
+        Dmod_Free(slot->pty);
+    }
     Dmod_Free(slot->backing_path);
     dmosi_mutex_destroy(slot->output_lock);
     Dmod_Free(slot);
+}
+
+/* Both queue indices are protected by the master lock. */
+static size_t queue_read(pty_queue_t *queue, void *data, size_t size)
+{
+    size_t count = size < queue->length ? size : queue->length;
+    for (size_t i = 0; i < count; ++i)
+    {
+        ((uint8_t *)data)[i] = queue->bytes[queue->head];
+        if (++queue->head == queue->capacity)
+            queue->head = 0;
+    }
+    queue->length -= count;
+    return count;
+}
+
+static size_t queue_write(pty_queue_t *queue, const void *data, size_t size)
+{
+    size_t space = queue->capacity - queue->length;
+    size_t count = size < space ? size : space;
+    size_t tail = (queue->head + queue->length) % queue->capacity;
+    for (size_t i = 0; i < count; ++i)
+    {
+        queue->bytes[tail] = ((const uint8_t *)data)[i];
+        if (++tail == queue->capacity)
+            tail = 0;
+    }
+    queue->length += count;
+    return count;
+}
+
+static size_t pty_slave_read(pty_t *pty, void *data, size_t size)
+{
+    for (;;)
+    {
+        dmosi_mutex_lock(pty->lock);
+        bool closed = pty->closed;
+        size_t count = closed ? 0 : queue_read(&pty->input, data, size);
+        dmosi_mutex_unlock(pty->lock);
+        if (closed || count != 0)
+            return count;
+        dmosi_thread_sleep(PTY_POLL_MS);
+    }
+}
+
+static size_t pty_slave_write(pty_t *pty, const void *data, size_t size)
+{
+    size_t sent = 0;
+    while (sent < size)
+    {
+        dmosi_mutex_lock(pty->lock);
+        bool closed = pty->closed;
+        if (!closed)
+            sent += queue_write(&pty->output, (const uint8_t *)data + sent, size - sent);
+        dmosi_mutex_unlock(pty->lock);
+        if (closed || sent == size)
+            break;
+        dmosi_thread_sleep(PTY_POLL_MS);
+    }
+    return sent;
 }
 
 /**
@@ -236,6 +323,8 @@ static void free_slot(dmtty_slot_t *slot)
  */
 static size_t handle_read(dmtty_handle_t *h, void *buffer, size_t size)
 {
+    if (h->slot->pty != NULL)
+        return pty_slave_read(h->slot->pty, buffer, size);
     if (h->backing_file != NULL)
     {
         return Dmod_FileRead(buffer, 1, size, h->backing_file);
@@ -251,6 +340,8 @@ static size_t handle_read(dmtty_handle_t *h, void *buffer, size_t size)
  */
 static size_t backing_write(dmtty_handle_t *h, const void *buffer, size_t size)
 {
+    if (h->slot->pty != NULL)
+        return pty_slave_write(h->slot->pty, buffer, size);
     if (h->backing_file != NULL)
     {
         return Dmod_FileWrite(buffer, 1, size, h->backing_file);
@@ -410,12 +501,13 @@ static int detach_internal(dmdrvi_context_t context, const char *name, bool forc
         dmosi_mutex_unlock(context->lock);
         return -ENOENT;
     }
-    if (slot->open_count > 0 && !force)
+    if (!force && (slot->open_count > 0 || slot->pty != NULL))
     {
         dmosi_mutex_unlock(context->lock);
         return -EBUSY;
     }
 
+    const bool private_pty = slot->pty != NULL;
     bool free_now = (slot->open_count == 0);
     dmdrvi_dev_num_t dev_num = slot->dev_num;
     dmlist_remove(context->slots, slot, compare_slot_ptr);
@@ -430,7 +522,7 @@ static int detach_internal(dmdrvi_context_t context, const char *name, bool forc
     /* Best-effort: libsystemd is an optional integration (device rules /
      * console@.ini), not a hard dependency of dmtty - a build/deployment
      * without it loaded must keep attaching/detaching nodes normally. */
-    if (Dmod_IsFunctionConnected((void*)libsystemd_notify_device_removed))
+    if (!private_pty && Dmod_IsFunctionConnected((void*)libsystemd_notify_device_removed))
     {
         int notify_ret = libsystemd_notify_device_removed(DMTTY_LIBSYSTEMD_DEVICE_CLASS, name);
         if (notify_ret != 0 && notify_ret != -ENOENT)
@@ -547,6 +639,120 @@ int dmtty_detach(const char *name)
         return -ENODEV;
     }
     return detach_internal(g_default_context, name, false);
+}
+
+int dmtty_pty_create(dmtty_pty_t *master)
+{
+    if (master == NULL)
+        return -EINVAL;
+    *master = NULL;
+    dmdrvi_context_t context = g_default_context;
+    if (context == NULL)
+        return -ENODEV;
+
+    dmtty_slot_t *slot = create_slot();
+    pty_t *pty = Dmod_Malloc(sizeof(*pty));
+    if (slot == NULL || pty == NULL)
+    {
+        if (slot != NULL)
+            free_slot(slot);
+        Dmod_Free(pty);
+        return -ENOMEM;
+    }
+    memset(pty, 0, sizeof(*pty));
+    pty->lock = dmosi_mutex_create(false);
+    if (pty->lock == NULL)
+    {
+        free_slot(slot);
+        Dmod_Free(pty);
+        return -ENOMEM;
+    }
+    pty->input = (pty_queue_t){ pty->input_bytes, sizeof(pty->input_bytes), 0, 0 };
+    pty->output = (pty_queue_t){ pty->output_bytes, sizeof(pty->output_bytes), 0, 0 };
+    pty->size = (dmtty_size_t){80, 24};
+    slot->pty = pty;
+    slot->flags = DMTTY_FLAGS_DEFAULT;
+    slot->dev_num.flags = DMDRVI_NUM_ALT_NAME;
+
+    dmosi_mutex_lock(context->lock);
+    do
+    {
+        Dmod_SnPrintf(slot->dev_num.alt_name, sizeof(slot->dev_num.alt_name),
+                      "pty%u", context->next_auto_index++);
+    } while (find_slot_by_name_locked(context, slot->dev_num.alt_name) != NULL);
+    bool added = dmlist_push_back(context->slots, slot);
+    dmosi_mutex_unlock(context->lock);
+    if (!added)
+    {
+        free_slot(slot);
+        return -ENOMEM;
+    }
+    dmdrvi_device_available(context, &slot->dev_num);
+    *master = slot;
+    return 0;
+}
+
+int dmtty_pty_path(dmtty_pty_t master, char *path, size_t capacity)
+{
+    if (master == NULL || path == NULL || capacity == 0)
+        return -EINVAL;
+    pty_t *pty = master->pty;
+    dmosi_mutex_lock(pty->lock);
+    size_t length = strlen(pty->path);
+    int ret = length == 0 ? -EAGAIN : length >= capacity ? -ENAMETOOLONG : 0;
+    if (ret == 0)
+        memcpy(path, pty->path, length + 1);
+    dmosi_mutex_unlock(pty->lock);
+    return ret;
+}
+
+int dmtty_pty_read(dmtty_pty_t master, void *data, size_t capacity)
+{
+    if (master == NULL || data == NULL)
+        return -EINVAL;
+    pty_t *pty = master->pty;
+    dmosi_mutex_lock(pty->lock);
+    size_t count = queue_read(&pty->output, data, capacity);
+    dmosi_mutex_unlock(pty->lock);
+    return (int)count;
+}
+
+int dmtty_pty_write(dmtty_pty_t master, const void *data, size_t size)
+{
+    if (master == NULL || data == NULL)
+        return -EINVAL;
+    pty_t *pty = master->pty;
+    dmosi_mutex_lock(pty->lock);
+    int ret = size > pty->input.capacity ? -EMSGSIZE :
+              size > pty->input.capacity - pty->input.length ? -EAGAIN : 0;
+    if (ret == 0)
+        queue_write(&pty->input, data, size);
+    dmosi_mutex_unlock(pty->lock);
+    return ret;
+}
+
+int dmtty_pty_resize(dmtty_pty_t master, uint16_t columns, uint16_t rows)
+{
+    if (master == NULL || columns == 0 || rows == 0)
+        return -EINVAL;
+    pty_t *pty = master->pty;
+    dmosi_mutex_lock(pty->lock);
+    pty->size = (dmtty_size_t){columns, rows};
+    dmosi_mutex_unlock(pty->lock);
+    return 0;
+}
+
+void dmtty_pty_close(dmtty_pty_t master)
+{
+    if (master == NULL)
+        return;
+    pty_t *pty = master->pty;
+    dmosi_mutex_lock(pty->lock);
+    pty->closed = true;
+    dmosi_mutex_unlock(pty->lock);
+    char name[DMDRVI_ALT_NAME_MAX_LEN + 1];
+    memcpy(name, master->dev_num.alt_name, sizeof(name));
+    (void)detach_internal(g_default_context, name, true);
 }
 
 /* ---- DMDRVI interface ---- */
@@ -682,6 +888,20 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _free, ( dmdrvi_context_t cont
     Dmod_Free(context);
 }
 
+/* Balances the open reservation, including when a private slave is
+ * unpublished while its handle is still being opened. */
+static void unpin_slot(dmdrvi_context_t context, dmtty_slot_t *slot, dmtty_handle_t *handle)
+{
+    dmosi_mutex_lock(context->lock);
+    if (slot->foreground_handle == handle)
+        slot->foreground_handle = NULL;
+    --slot->open_count;
+    bool release = slot->detached && slot->open_count == 0;
+    dmosi_mutex_unlock(context->lock);
+    if (release)
+        free_slot(slot);
+}
+
 /*
  * NOTE on the `_open` signature: dmdrvi.h documents dmdrvi_open() as taking a
  * trailing `const dmdrvi_dev_num_t*` so dmdevfs can tell the driver which of
@@ -726,9 +946,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void*, _open, ( dmdrvi_context_t con
         if (backing_file == NULL)
         {
             DMOD_LOG_ERROR("dmtty: failed to open backing file '%s'\n", slot->backing_path);
-            dmosi_mutex_lock(context->lock);
-            slot->open_count--;
-            dmosi_mutex_unlock(context->lock);
+            unpin_slot(context, slot, NULL);
             return NULL;
         }
     }
@@ -737,9 +955,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void*, _open, ( dmdrvi_context_t con
     if (handle == NULL)
     {
         Dmod_FileClose(backing_file);
-        dmosi_mutex_lock(context->lock);
-        slot->open_count--;
-        dmosi_mutex_unlock(context->lock);
+        unpin_slot(context, slot, NULL);
         return NULL;
     }
     memset(handle, 0, sizeof(*handle));
@@ -767,29 +983,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _close, ( dmdrvi_context_t con
         Dmod_FileClose(h->backing_file);
     }
 
-    dmosi_mutex_lock(context->lock);
-    if (h->slot->open_count > 0)
-    {
-        h->slot->open_count--;
-    }
-    if (h->slot->foreground_handle == h)
-    {
-        /* Unclaim: the next handle to attempt a read (foreground or
-         * background) becomes the new foreground reader. */
-        h->slot->foreground_handle = NULL;
-    }
-    /* Already unpublished by a force-detach while this was the last open
-     * handle on it (see detach_internal()'s `force` parameter) - finish the
-     * free that was deferred until now. */
-    bool release_slot = h->slot->detached && h->slot->open_count == 0;
-    dmtty_slot_t *slot_to_free = release_slot ? h->slot : NULL;
-    dmosi_mutex_unlock(context->lock);
-
-    if (slot_to_free != NULL)
-    {
-        free_slot(slot_to_free);
-    }
-
+    unpin_slot(context, h->slot, h);
     Dmod_Free(handle);
 }
 
@@ -825,6 +1019,11 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _read, ( dmdrvi_cont
     {
         bool is_foreground;
         dmosi_mutex_lock(context->lock);
+        if (slot->detached)
+        {
+            dmosi_mutex_unlock(context->lock);
+            return 0;
+        }
         if (slot->foreground_handle == NULL)
         {
             slot->foreground_handle = h;
@@ -966,6 +1165,14 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, int, _ioctl, ( dmdrvi_context_t cont
 
     switch (command)
     {
+        case dmtty_ioctl_cmd_get_size:
+            if (arg == NULL) return -EINVAL;
+            if (slot->pty == NULL) return -ENOTTY;
+            dmosi_mutex_lock(slot->pty->lock);
+            *(dmtty_size_t *)arg = slot->pty->size;
+            dmosi_mutex_unlock(slot->pty->lock);
+            return 0;
+
         case dmtty_ioctl_cmd_get_onlcr:
             if (arg == NULL) return -EINVAL;
             dmosi_mutex_lock(slot->output_lock);
@@ -997,7 +1204,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, int, _ioctl, ( dmdrvi_context_t cont
              * separately (see Dmod_SetKernelInputFlags() in dmod_sal.h), entirely
              * independent of slot->flags above. Forward there too, exactly as
              * handle_read()/handle_write() forward reads/writes in that same case. */
-            if (h->backing_file == NULL)
+            if (h->backing_file == NULL && slot->pty == NULL)
             {
                 uint32_t kernel_flags = 0;
                 if (slot->flags & dmtty_flag_echo)      kernel_flags |= DMOD_STDIN_FLAG_ECHO;
@@ -1015,6 +1222,7 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, int, _ioctl, ( dmdrvi_context_t cont
 
         case dmtty_ioctl_cmd_set_backing_path:
         {
+            if (slot->pty != NULL) return -ENOTTY;
             if (arg == NULL) return -EINVAL;
             const char *new_path = (const char *)arg;
 
@@ -1124,6 +1332,16 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _path_ready, ( dmdrvi_context_
     char name_buf[DMDRVI_ALT_NAME_MAX_LEN + 1];
     if (slot != NULL)
     {
+        if (slot->pty != NULL)
+        {
+            pty_t *pty = slot->pty;
+            dmosi_mutex_lock(pty->lock);
+            if (strlen(path) < sizeof(pty->path))
+                memcpy(pty->path, path, strlen(path) + 1);
+            dmosi_mutex_unlock(pty->lock);
+            dmosi_mutex_unlock(context->lock);
+            return;
+        }
         Dmod_SnPrintf(name_buf, sizeof(name_buf), "%s", slot->dev_num.alt_name);
     }
     dmosi_mutex_unlock(context->lock);

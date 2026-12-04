@@ -233,3 +233,21 @@ Dmod_Ioctl(file, dmtty_ioctl_cmd_set_onlcr, &enabled);
 This preference is independent of input echo/canonical flags. For binary
 output, disable `onlcr` explicitly (or write to the backing device directly).
 Clearing input flags alone still permits terminal output in shell line editors.
+
+### Private pseudoterminal
+
+`dmtty_pty_create(&master)` publishes a private slave through the active dmdevfs
+mount. Use `dmtty_pty_path()` to retrieve its absolute path after publication.
+An empty path is reported as `-EAGAIN`. Applications can connect a child
+process's standard streams to that path using the usual DMOD stream redirects.
+The slave does not emit a device event for console services.
+
+`dmtty_pty_write()` queues input for the slave and accepts one complete byte
+sequence at a time. If the bounded input queue is full, the caller can retry
+later. `dmtty_pty_read()` is nonblocking and drains the slave's output.
+`dmtty_pty_resize()` publishes the dimensions with the
+`dmtty_ioctl_cmd_get_size` ioctl on the slave.
+
+`dmtty_pty_close()` hangs up the session. Existing slave handles receive EOF
+and the private node is unpublished. The caller owns the master and must
+stop using it after close. A mounted dmtty context must outlive its masters.
