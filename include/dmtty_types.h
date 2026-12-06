@@ -24,12 +24,24 @@ typedef enum
     dmtty_flag_none      = 0,
     dmtty_flag_echo      = (1 << 0),  /**< Echo bytes read from the backing file back to it */
     dmtty_flag_canonical = (1 << 1),  /**< Canonical (line-buffered) mode: assemble a full line before a read() returns any of it */
+    dmtty_flag_isig      = (1 << 2),  /**< Signal mode: the interrupt character (DMTTY_VINTR) is intercepted by the line discipline and turned into SIGINT for the foreground process instead of being read as data */
 } dmtty_flags_t;
 
 /**
- * @brief Convenience default flags: echo + canonical, matching a typical interactive terminal
+ * @brief Convenience default flags: echo + canonical + isig, matching a typical interactive terminal
  */
-#define DMTTY_FLAGS_DEFAULT   ((uint32_t)(dmtty_flag_echo | dmtty_flag_canonical))
+#define DMTTY_FLAGS_DEFAULT   ((uint32_t)(dmtty_flag_echo | dmtty_flag_canonical | dmtty_flag_isig))
+
+/**
+ * @brief The interrupt character the line discipline watches for when isig is on
+ *
+ * The POSIX VINTR: Ctrl+C on a serial console. With dmtty_flag_isig set, a
+ * read that meets this byte does not deliver it (or any partially assembled
+ * input) to the reader - the line discipline discards it and delivers
+ * DMOSI_SIGNAL_INT to the process that currently owns the node's foreground
+ * instead (see dmosi_process_signal()).
+ */
+#define DMTTY_VINTR           0x03
 
 /**
  * @brief IOCTL commands supported on dmtty device nodes
@@ -39,14 +51,24 @@ typedef enum
  * open handle (the first one to read it, by default). Reads through any other,
  * background, handle on the same node quietly block instead of racing the
  * foreground handle for incoming bytes - the dmtty equivalent of POSIX
- * SIGTTIN/job control, without an actual signal. Ownership is released when the
+ * SIGTTIN/job control. Ownership is released when the
  * foreground handle is closed, at which point the node is unclaimed again and
  * the next handle to attempt a read (foreground or not) claims it.
+ *
+ * The foreground ownership also decides who receives the signals the line
+ * discipline generates: when a handle claims a node - by reading it first, or
+ * by claiming it explicitly - dmtty records the process the claim happens in
+ * (dmosi_process_current()) as the node's foreground process, and delivers
+ * DMTTY_VINTR (Ctrl+C, when dmtty_flag_isig is on) to that process as
+ * DMOSI_SIGNAL_INT (see dmosi_process_signal()). A claim with no process
+ * behind it (early boot, a read not bound to any process) simply has no one
+ * to signal.
  *
  * dmtty_ioctl_cmd_release_foreground gives the ownership up without closing the
  * handle: a shell that waits for a child it started in the foreground releases the
  * node (the child reads through a handle of its own and claims it with its first
- * read) and claims it back when the child is done.
+ * read - becoming the foreground process with it) and claims it back when the
+ * child is done.
  */
 typedef enum
 {

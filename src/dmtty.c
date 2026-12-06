@@ -846,8 +846,9 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_context_t, _create, ( dmini_c
 
     bool echo_enabled = string_to_bool((config != NULL) ? dmini_get_string(config, "dmtty", "echo", "on") : "on", true);
     bool canonical_enabled = string_to_bool((config != NULL) ? dmini_get_string(config, "dmtty", "canonical", "on") : "on", true);
+    bool isig_enabled = string_to_bool((config != NULL) ? dmini_get_string(config, "dmtty", "isig", "on") : "on", true);
     main_slot->onlcr = string_to_bool((config != NULL) ? dmini_get_string(config, "dmtty", "onlcr", "on") : "on", true);
-    main_slot->flags = (echo_enabled ? dmtty_flag_echo : 0) | (canonical_enabled ? dmtty_flag_canonical : 0);
+    main_slot->flags = (echo_enabled ? dmtty_flag_echo : 0) | (canonical_enabled ? dmtty_flag_canonical : 0) | (isig_enabled ? dmtty_flag_isig : 0);
 
     if (!dmlist_push_back(context->slots, main_slot))
     {
@@ -874,12 +875,13 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_context_t, _create, ( dmini_c
     *dev_num = main_slot->dev_num;
     g_default_context = context;
 
-    DMOD_LOG_INFO("dmtty configured: alt_name='%s'%s%s (echo=%s, canonical=%s)\n",
+    DMOD_LOG_INFO("dmtty configured: alt_name='%s'%s%s (echo=%s, canonical=%s, isig=%s)\n",
         main_slot->dev_num.alt_name,
         main_slot->backing_path != NULL ? " backed by " : "",
         main_slot->backing_path != NULL ? main_slot->backing_path : "",
         echo_enabled ? "on" : "off",
-        canonical_enabled ? "on" : "off");
+        canonical_enabled ? "on" : "off",
+        isig_enabled ? "on" : "off");
 
     return context;
 }
@@ -1028,6 +1030,32 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, void, _close, ( dmdrvi_context_t con
     Dmod_Free(handle);
 }
 
+/**
+ * @brief Deliver SIGINT to the process the interrupt character stands for
+ *
+ * Called from _read() when the line discipline intercepts DMTTY_VINTR and
+ * isig is on. Only the foreground handle's read gets that far - the
+ * arbitration in _read() lets no other handle pull bytes - and a read runs
+ * on the foreground reader's own thread, so dmosi_process_current() is
+ * exactly the process Ctrl+C means: the shell at its prompt, or the child a
+ * shell started in the foreground. Before dmosi is up (or for a read not
+ * bound to any process) there is no one to signal, and the byte is still
+ * discarded as the line discipline's control character.
+ *
+ * Must be called without holding any dmtty lock: with the default signal
+ * disposition this kills the foreground process - for a child reading its
+ * own stdin that is the very thread calling us, and a thread being killed
+ * from inside a read must not be behind a mutex that never gets released.
+ */
+static void deliver_vintr(void)
+{
+    dmosi_process_t process = dmosi_process_current();
+    if (process != NULL)
+    {
+        (void)dmosi_process_signal(process, DMOSI_SIGNAL_INT);
+    }
+}
+
 dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _read, ( dmdrvi_context_t context, void* handle, void* buffer, size_t size, dmdrvi_offset_t offset ))
 {
     /* dmtty is a stream device (terminal), not seekable - offset has no
@@ -1090,14 +1118,42 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _read, ( dmdrvi_cont
     uint32_t flags = slot->flags;
     bool echo = (flags & dmtty_flag_echo) != 0;
     bool canonical = (flags & dmtty_flag_canonical) != 0;
+    bool isig = (flags & dmtty_flag_isig) != 0;
     uint8_t *out = (uint8_t *)buffer;
 
     if (!canonical)
     {
         size_t n = handle_read(h, out, size);
+        bool interrupted = false;
+        if (isig)
+        {
+            /* The interrupt character is never data: it ends the read here,
+             * taking everything that followed it in the same batch with it -
+             * the bytes before it are still delivered. */
+            for (size_t i = 0; i < n; i++)
+            {
+                if (out[i] == DMTTY_VINTR)
+                {
+                    n = i;
+                    interrupted = true;
+                    break;
+                }
+            }
+        }
         if (echo && n > 0)
         {
             handle_write(h, out, n);
+        }
+        if (interrupted)
+        {
+            /* The signal is how the interruption is reported - the read
+             * itself just returns whatever preceded the interrupt character
+             * (0 when there was none), the same "nothing available" answer
+             * an empty backing file gives. This stack has no EINTR plumbing
+             * above the driver (dmdevfs maps any negative to a generic
+             * error, dmvfs logs it as a failed read), so a negative here
+             * would surface as a misleading [ERROR] on every Ctrl+C. */
+            deliver_vintr();
         }
         return (dmdrvi_ssize_t)n;
     }
@@ -1112,6 +1168,23 @@ dmod_dmdrvi_dif_api_declaration(2.0, dmtty, dmdrvi_ssize_t, _read, ( dmdrvi_cont
         if (n == 0)
         {
             break; /* No more data available right now */
+        }
+
+        if (isig && byte == DMTTY_VINTR)
+        {
+            /* The interrupt character is never data and never echoed: the
+             * partially assembled line is discarded with it, and the signal
+             * goes to whoever owns the terminal (see deliver_vintr()). The
+             * read reports "no line available yet" - the same answer as
+             * before any byte arrived - because the signal, not the read's
+             * return value, is how the interruption travels (see the raw
+             * path's comment for why not -EINTR). */
+            h->line_len = 0;
+            h->line_pos = 0;
+            h->have_line = false;
+            h->skip_next_lf = false;
+            deliver_vintr();
+            return 0;
         }
 
         /* Many serial terminals (e.g. minicom) send a bare CR ('\r') for
