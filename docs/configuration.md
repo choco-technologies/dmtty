@@ -17,9 +17,10 @@ All parameters are in the `[dmtty]` section:
 | `echo` | bool (`on`/`off`/`1`/`0`/`true`/`false`) | `on` | Echo bytes read back to the backing file (or to raw kernel stdout, while unbound) |
 | `onlcr` | bool (`on`/`off`/`1`/`0`/`true`/`false`) | `on` | Convert output LF to CRLF, preserving existing CRLF; independent of echo/canonical input flags |
 | `canonical` | bool (`on`/`off`/`1`/`0`/`true`/`false`) | `on` | Assemble input into complete lines before a read returns any of it |
+| `isig` | bool (`on`/`off`/`1`/`0`/`true`/`false`) | `on` | Signal mode: intercept the interrupt character (Ctrl+C, `DMTTY_VINTR`) and deliver SIGINT to the foreground process instead of reading it as data (see [Signal processing](#signal-processing-isig)) |
 
 Since `config` may also be `NULL` (dmtty is not given a config file at all),
-the same defaults (`echo=on`, `canonical=on`, `onlcr=on`, unbound) apply in that case
+the same defaults (`echo=on`, `canonical=on`, `isig=on`, `onlcr=on`, unbound) apply in that case
 too.
 
 ## Examples
@@ -47,7 +48,43 @@ backing=/dev/dmuart2
 echo=off
 canonical=off
 onlcr=off
+isig=off
 ```
+
+`isig=off` matters here: a binary protocol can legitimately carry `0x03` as
+data, and with signal mode on the line discipline would swallow it as Ctrl+C.
+
+## Signal processing (`isig`)
+
+With signal mode on (the default), the interrupt character - `DMTTY_VINTR`,
+`0x03`, Ctrl+C on a serial console - belongs to the line discipline, not to
+the data:
+
+- it is never echoed and never returned to a reader;
+- in canonical mode it discards the partially assembled line with it;
+- in raw mode it ends the current read (bytes read before it in the same
+  batch are still delivered) and the read reports no data - the signal,
+  not the read's return value, is how the interruption travels;
+- dmtty delivers `DMOSI_SIGNAL_INT` to the process that owns the node's
+  foreground (see below), via `dmosi_process_signal()`.
+
+Who receives the signal: only the foreground handle's read reaches the
+interception, and a read runs on the foreground reader's own thread - so the
+signal goes to exactly the process Ctrl+C means: the shell at its prompt, or
+the child a shell started in the foreground. Before dmosi is up, or for a
+read not bound to any process, the byte is still consumed but there is no one
+to signal.
+
+What the receiving process does with it is dmosi's Signal API
+(`dmosi_process_set_signal_disposition()` / `dmosi_process_take_signal()`):
+a process with the default disposition is terminated (exit status
+`DMOSI_SIGNAL_EXIT_STATUS(DMOSI_SIGNAL_INT)`), a process that catches SIGINT
+- like a shell does at its prompt - retrieves it and reacts itself.
+
+The flag is also runtime-settable per node with `dmtty_ioctl_cmd_set_flags`
+(`dmtty_flag_isig`), like `echo` and `canonical`. A shell line editor that
+turns echo and canonical off for its own line editing keeps signal mode on -
+that is precisely where Ctrl+C has to keep working.
 
 ## Additional Nodes
 

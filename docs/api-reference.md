@@ -77,10 +77,18 @@ Reads from the backing file through the node's line discipline:
   enabled) until a complete line (`\n`-terminated, or capped at an internal
   128-byte buffer) is assembled, then hands it back to the caller - possibly
   across multiple calls if `size` is smaller than the line.
+- With signal mode on (`dmtty_flag_isig`), the interrupt character
+  (`DMTTY_VINTR`, Ctrl+C) is never data: in canonical mode it discards the
+  partially assembled line with it, in raw mode it ends the read after the
+  bytes preceding it in the same batch, and `DMOSI_SIGNAL_INT` is delivered
+  to the process the read runs in (the node's foreground process).
 
 `offset` is ignored: dmtty nodes are streams, not seekable files.
 
-**Returns:** Number of bytes copied into `buffer` (`0` if nothing is available yet).
+**Returns:** Number of bytes copied into `buffer` (`0` if nothing is available
+yet - which also covers a read whose `DMTTY_VINTR` interception left no byte
+to deliver; the `DMOSI_SIGNAL_INT` it put on the foreground process, not the
+return value, is how that interruption is reported).
 
 ---
 
